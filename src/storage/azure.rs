@@ -259,6 +259,57 @@ mod tests {
         assert_eq!(metadata_from_attributes(&attributes), metadata);
     }
 
+    use crate::storage::tests::{FakeS3, SHORT, start_fake_s3};
+
+    fn storage_for(endpoint: String) -> AzureStorage {
+        let settings = AzureSettings {
+            account_name: Some("acct".to_owned()),
+            access_key: Some("bW9ja19hY2Nlc3Nfa2V5".into()),
+            container_name: "turbo".to_owned(),
+            endpoint: Some(endpoint),
+            use_emulator: false,
+        };
+        AzureStorage::with_timeouts(&settings, SHORT)
+    }
+
+    async fn read_all(storage: &AzureStorage) -> Result<usize, StorageError> {
+        let id = ArtifactId::new("team".to_owned(), "abc123".to_owned()).unwrap();
+        let mut file = storage.get_file(&id).await?;
+        let mut read = 0;
+        while let Some(chunk) = file.bytes.next().await {
+            read += chunk?.len();
+        }
+        Ok(read)
+    }
+
+    /// A download that keeps sending data finishes, even when it takes longer
+    /// than the limit for a whole request.
+    #[tokio::test]
+    async fn streams_a_download_that_outlasts_the_request_limit() {
+        let gap = Duration::from_millis(100);
+        let storage = storage_for(start_fake_s3(FakeS3::Slow { chunks: 8, gap }));
+
+        assert_eq!(read_all(&storage).await.unwrap(), 8);
+    }
+
+    #[tokio::test]
+    async fn stops_a_download_when_the_body_stalls() {
+        let storage = storage_for(start_fake_s3(FakeS3::StallBody));
+
+        let error = read_all(&storage).await.unwrap_err();
+
+        assert!(error.to_string().contains("time limit"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn stops_a_download_when_azure_never_answers() {
+        let storage = storage_for(start_fake_s3(FakeS3::StallHeaders));
+
+        let error = read_all(&storage).await.unwrap_err();
+
+        assert!(error.to_string().contains("time limit"), "{error}");
+    }
+
     #[test]
     fn debug_output_hides_the_access_key() {
         let settings = AzureSettings {

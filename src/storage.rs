@@ -423,9 +423,10 @@ mod tests {
         }
     }
 
-    /// What the fake S3 does after it reads a request.
+    /// What the fake S3 does after it reads a request. The Azure backend
+    /// tests use it too, so responses carry the headers Azure always sends.
     #[derive(Clone, Copy)]
-    enum FakeS3 {
+    pub(super) enum FakeS3 {
         /// Sends `chunks` bytes of the body, one each `gap`.
         Slow { chunks: usize, gap: Duration },
         /// Sends the headers and one byte, then waits forever.
@@ -435,7 +436,7 @@ mod tests {
     }
 
     /// Starts a fake S3 on loopback and returns its endpoint.
-    fn start_fake_s3(behavior: FakeS3) -> String {
+    pub(super) fn start_fake_s3(behavior: FakeS3) -> String {
         use std::io::{BufRead, BufReader, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -451,8 +452,9 @@ mod tests {
                     }
                     match behavior {
                         FakeS3::Slow { chunks, gap } => {
-                            let head =
-                                format!("HTTP/1.1 200 OK\r\nContent-Length: {chunks}\r\n\r\n");
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {chunks}\r\n{FAKE_BLOB_HEADERS}\r\n"
+                            );
                             let _ = stream.write_all(head.as_bytes());
                             for _ in 0..chunks {
                                 let _ = stream.write_all(b"x");
@@ -461,8 +463,10 @@ mod tests {
                             }
                         }
                         FakeS3::StallBody => {
-                            let _ =
-                                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx");
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n{FAKE_BLOB_HEADERS}\r\nx"
+                            );
+                            let _ = stream.write_all(head.as_bytes());
                             let _ = stream.flush();
                             std::thread::sleep(Duration::from_secs(30));
                         }
@@ -482,7 +486,10 @@ mod tests {
         S3Storage::with_timeouts(&settings, timeouts)
     }
 
-    const SHORT: StorageTimeouts = StorageTimeouts {
+    const FAKE_BLOB_HEADERS: &str =
+        "Last-Modified: Thu, 10 Dec 2026 12:00:00 GMT\r\nETag: \"0x8DD0000000000\"\r\n";
+
+    pub(super) const SHORT: StorageTimeouts = StorageTimeouts {
         request: Duration::from_millis(300),
         stream_idle: Duration::from_millis(300),
     };
