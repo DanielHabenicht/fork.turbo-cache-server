@@ -10,7 +10,7 @@ Read this file before changing the repository. Keep these instructions short and
 
 - `src/startup.rs` composes the Actix app, routes, middleware, settings, and storage.
 - `src/routes/` handles the HTTP contract; `src/routes/artifacts.rs` maps artifact requests, responses, and metadata.
-- `src/storage.rs` owns S3 operations and translates storage failures.
+- `src/storage.rs` owns S3 operations, picks the backend from settings, and translates storage failures; `src/storage/azure.rs` is the Azure Blob Storage backend.
 - `src/auth/` handles the optional shared `TURBO_TOKEN`.
 - `src/app_settings.rs` reads environment settings; `src/telemetry.rs` sets up tracing and metrics.
 - `tests/e2e/` exercises the server over HTTP with a Wiremock S3 endpoint.
@@ -19,7 +19,7 @@ Read this file before changing the repository. Keep these instructions short and
 ## Design rules
 
 - Keep this one crate unless a concrete change needs a new module or crate. Put domain decisions in Rust types and functions close to the behavior they govern. Do not copy a database-oriented DDD layer structure into this server.
-- Keep HTTP parsing, status codes, and response shapes at the route seam; keep bucket access and S3 error translation in `storage.rs`. Wire concrete dependencies in `startup.rs`.
+- Keep HTTP parsing, status codes, and response shapes at the route seam; keep bucket access and storage error translation in `storage.rs` and `storage/`. Wire concrete dependencies in `startup.rs`.
 - Preserve streaming for artifact uploads and downloads. Do not buffer whole artifacts merely to simplify a change.
 - Treat request paths, query values, headers, and stored metadata as untrusted. Keep team and artifact key handling consistent across PUT, GET, and HEAD. A team name is a storage namespace, not an authenticated account: `TURBO_TOKEN` is one optional shared server token.
 - Do not log tokens, credentials, artifact contents, or unbounded client-supplied values. Keep secrets out of `Debug` output and tracing fields.

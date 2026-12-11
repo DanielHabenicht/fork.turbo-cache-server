@@ -12,12 +12,14 @@
 
 ### How can I use this in my monorepo?
 
-Make sure that you have an S3-compatible storage available. We currently tested
-with:
+Make sure that you have an S3-compatible storage or an Azure Blob Storage
+container available. We currently tested with:
 
 - [Amazon S3](https://aws.amazon.com/s3/)
 - [Cloudflare R2](https://www.cloudflare.com/en-gb/developer-platform/r2/)
 - [RustFS](https://github.com/rustfs/rustfs)
+- [Azure Blob Storage](https://learn.microsoft.com/en-us/azure/storage/blobs/) and its
+  [Azurite](https://github.com/Azure/Azurite) emulator (see [Azure Blob Storage](#azure-blob-storage))
 
 The GitHub Action supports both **Linux** (`x64` and `arm64`) and **macOS Apple Silicon** (`arm64` only; Intel macOS is no longer supported) runners. Here is how to use it:
 
@@ -105,6 +107,58 @@ docker run \
   -e TURBO_TOKEN=secret-turbo-token \
   -p "8000:8000" \
   ghcr.io/brunojppb/turbo-cache-server:latest
+```
+
+## Azure Blob Storage
+
+Set `STORAGE_BACKEND=azure` to store artifacts in an Azure Blob Storage
+container instead of an S3 bucket. The `S3_*` variables are then ignored.
+
+| Variable | Description |
+| --- | --- |
+| `STORAGE_BACKEND` | `s3` (default) or `azure` |
+| `AZURE_STORAGE_ACCOUNT_NAME` | The storage account name |
+| `AZURE_CONTAINER_NAME` | The container that holds the artifacts. Defaults to `turbo`. The server does not create it. |
+| `AZURE_STORAGE_ACCOUNT_KEY` | Optional: an account access key. Leave it out to use an identity instead. |
+| `AZURE_STORAGE_ENDPOINT` | Optional: replaces `https://{account}.blob.core.windows.net`, for example for a private endpoint or a sovereign cloud |
+| `AZURE_STORAGE_USE_EMULATOR` | Optional: `true` talks to Azurite at `AZURITE_BLOB_STORAGE_URL` (default `http://127.0.0.1:10000`) with its well-known development account |
+
+Without an account key, the server takes its credentials from the environment
+and uses the first that is complete:
+
+1. [AKS workload identity](https://learn.microsoft.com/en-us/azure/aks/workload-identity-overview):
+   `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_FEDERATED_TOKEN_FILE`, which
+   the AKS webhook injects into the pod.
+2. A service principal secret: `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` and
+   `AZURE_TENANT_ID`.
+3. A SAS token: `AZURE_STORAGE_SAS_KEY`.
+4. A managed identity, for example on a VM or App Service.
+
+The identity needs the `Storage Blob Data Contributor` role on the container.
+
+```shell
+docker run \
+  -e STORAGE_BACKEND=azure \
+  -e AZURE_STORAGE_ACCOUNT_NAME=mystorageaccount \
+  -e AZURE_CONTAINER_NAME=turbo \
+  -e AZURE_STORAGE_ACCOUNT_KEY=KEY \
+  -p "8000:8000" \
+  ghcr.io/brunojppb/turbo-cache-server:latest
+```
+
+Azure blob metadata names cannot contain hyphens, so the server stores the
+`x-artifact-tag` and `x-artifact-duration` values as the `x_artifact_tag` and
+`x_artifact_duration` metadata of each blob. Blobs use the same
+`{team}/{hash}` layout as S3 objects.
+
+### Trying it locally with Azurite
+
+```shell
+docker run -d -p 10000:10000 mcr.microsoft.com/azure-storage/azurite \
+  azurite-blob --blobHost 0.0.0.0
+az storage container create --name turbo \
+  --connection-string "UseDevelopmentStorage=true"
+STORAGE_BACKEND=azure AZURE_STORAGE_USE_EMULATOR=true cargo run
 ```
 
 ## Authentication
@@ -398,6 +452,7 @@ You can also set a specific expiration date:
 - **Cloudflare R2**: Supports S3-compatible lifecycle API. Use the same AWS CLI commands with your R2 endpoint.
 - **Tigris**: Supports object expiration via lifecycle rules. See the [Tigris object expiration documentation](https://www.tigrisdata.com/docs/buckets/objects-expiration/) for details.
 - **RustFS**: Use the AWS CLI with your RustFS endpoint when your deployment exposes the S3 lifecycle APIs.
+- **Azure Blob Storage**: Use a [lifecycle management policy](https://learn.microsoft.com/en-us/azure/storage/blobs/lifecycle-management-overview) with a `delete` action on `daysAfterModificationGreaterThan`, filtered to the cache container with a `prefixMatch` such as `turbo/`.
 
 ### Important Considerations
 

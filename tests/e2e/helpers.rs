@@ -1,5 +1,5 @@
 use decay::{
-    app_settings::get_settings,
+    app_settings::{StorageBackend, get_settings},
     telemetry::{get_telemetry_subscriber, init_telemetry_subscriber},
 };
 use dotenv::dotenv;
@@ -24,6 +24,10 @@ pub struct TestAppConfig {
     /// Replaces the mock S3 endpoint. Point it at a dead address to exercise
     /// the path where the bucket cannot be reached.
     pub s3_endpoint: Option<String>,
+    /// Stores artifacts through the Azure Blob Storage client instead of S3.
+    /// The mock storage server then answers Azure requests under
+    /// `/{bucket_name}/{team}/{hash}`.
+    pub azure: bool,
 }
 
 #[allow(clippy::let_underscore_future)]
@@ -47,6 +51,15 @@ pub async fn spawn_app(config: Option<TestAppConfig>) -> TestApp {
     app_settings.s3_access_key = Some("mock_access_key".into());
     app_settings.s3_secret_key = Some("mock_secret_key".into());
     app_settings.turbo_token = config.turbo_token.map(SecretString::from);
+
+    if config.azure {
+        app_settings.storage_backend = StorageBackend::Azure;
+        app_settings.azure.account_name = Some("mockaccount".to_owned());
+        app_settings.azure.access_key = Some("bW9ja19hY2Nlc3Nfa2V5".into());
+        app_settings.azure.container_name.clone_from(&bucket_name);
+        app_settings.azure.endpoint = app_settings.s3_endpoint.clone();
+        app_settings.azure.use_emulator = false;
+    }
 
     let server = decay::startup::run(listener, app_settings).expect("Could not bind to listener");
     let _ = tokio::spawn(server);

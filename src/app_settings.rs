@@ -55,6 +55,48 @@ impl FromStr for S3ServerSideEncryption {
     }
 }
 
+/// Where artifacts are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StorageBackend {
+    /// An S3 bucket, or a bucket on an S3-compatible service.
+    #[default]
+    S3,
+    /// An Azure Blob Storage container.
+    Azure,
+}
+
+impl FromStr for StorageBackend {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "s3" => Ok(Self::S3),
+            "azure" => Ok(Self::Azure),
+            _ => Err(format!(
+                "Invalid storage backend: '{s}'. Valid values are: s3, azure"
+            )),
+        }
+    }
+}
+
+/// Settings for the Azure Blob Storage backend.
+///
+/// The client also reads every other `AZURE_*` variable that `object_store`
+/// knows, so workload identity (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
+/// `AZURE_FEDERATED_TOKEN_FILE`), managed identity, a service principal secret
+/// or a SAS token work without settings of their own here.
+#[derive(Clone, Default)]
+pub struct AzureSettings {
+    pub account_name: Option<String>,
+    pub access_key: Option<SecretString>,
+    pub container_name: String,
+    /// Replaces `https://{account}.blob.core.windows.net`.
+    pub endpoint: Option<String>,
+    /// Talks to Azurite on `AZURITE_BLOB_STORAGE_URL`
+    /// (default `http://127.0.0.1:10000`) with its well-known account.
+    pub use_emulator: bool,
+}
+
 #[derive(Clone)]
 pub struct AppSettings {
     /// Host where to bind the server to
@@ -74,6 +116,14 @@ pub struct AppSettings {
     /// The server-side encryption algorithm to use for the S3 bucket.
     pub s3_server_side_encryption: Option<S3ServerSideEncryption>,
     pub turbo_token: Option<SecretString>,
+    pub storage_backend: StorageBackend,
+    pub azure: AzureSettings,
+}
+
+fn env_flag(name: &str) -> bool {
+    env::var(name)
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false)
 }
 
 pub fn get_settings() -> AppSettings {
@@ -88,9 +138,7 @@ pub fn get_settings() -> AppSettings {
     let s3_secret_key = env::var("S3_SECRET_KEY").ok().map(SecretString::from);
     let s3_region = env::var("S3_REGION").unwrap_or("eu-central-1".to_owned());
     let s3_endpoint = env::var("S3_ENDPOINT").ok();
-    let s3_use_path_style = env::var("S3_USE_PATH_STYLE")
-        .map(|v| v == "true" || v == "1")
-        .unwrap_or(false);
+    let s3_use_path_style = env_flag("S3_USE_PATH_STYLE");
     let s3_server_side_encryption = env::var("S3_SERVER_SIDE_ENCRYPTION").ok().map(|v| {
         v.parse::<S3ServerSideEncryption>()
             .expect("Invalid S3_SERVER_SIDE_ENCRYPTION value")
@@ -101,6 +149,20 @@ pub fn get_settings() -> AppSettings {
     let s3_bucket_name = env::var("S3_BUCKET_NAME").unwrap_or("turbo".to_owned());
 
     let turbo_token = env::var("TURBO_TOKEN").ok().map(SecretString::from);
+
+    let storage_backend = env::var("STORAGE_BACKEND")
+        .map(|v| v.parse().expect("Invalid STORAGE_BACKEND value"))
+        .unwrap_or_default();
+
+    let azure = AzureSettings {
+        account_name: env::var("AZURE_STORAGE_ACCOUNT_NAME").ok(),
+        access_key: env::var("AZURE_STORAGE_ACCOUNT_KEY")
+            .ok()
+            .map(SecretString::from),
+        container_name: env::var("AZURE_CONTAINER_NAME").unwrap_or("turbo".to_owned()),
+        endpoint: env::var("AZURE_STORAGE_ENDPOINT").ok(),
+        use_emulator: env_flag("AZURE_STORAGE_USE_EMULATOR"),
+    };
 
     AppSettings {
         host,
@@ -113,6 +175,8 @@ pub fn get_settings() -> AppSettings {
         s3_use_path_style,
         s3_server_side_encryption,
         turbo_token,
+        storage_backend,
+        azure,
     }
 }
 
@@ -176,6 +240,18 @@ mod tests {
             S3ServerSideEncryption::AwsKmsDsse.to_string(),
             "aws:kms:dsse"
         );
+    }
+
+    #[test]
+    fn parse_storage_backend_ignores_case() {
+        assert_eq!("s3".parse(), Ok(StorageBackend::S3));
+        assert_eq!("Azure".parse(), Ok(StorageBackend::Azure));
+    }
+
+    #[test]
+    fn parse_invalid_storage_backend_returns_error() {
+        let result = "gcs".parse::<StorageBackend>();
+        assert!(result.unwrap_err().contains("Invalid storage backend"));
     }
 
     #[test]

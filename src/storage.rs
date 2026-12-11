@@ -2,30 +2,38 @@ use std::collections::HashMap;
 use std::time::Duration;
 use std::{fmt, io};
 
-use futures::{Stream, StreamExt, stream};
-use s3::{Bucket, Region, creds::Credentials, error::S3Error, request::ResponseDataStream};
+use actix_web::web::Bytes;
+use futures::{Stream, StreamExt, stream, stream::BoxStream};
+use s3::{Bucket, Region, creds::Credentials, error::S3Error};
 use secrecy::ExposeSecret;
 use tokio::io::AsyncRead;
 
-use crate::app_settings::{AppSettings, S3ServerSideEncryption};
+use crate::app_settings::{AppSettings, S3ServerSideEncryption, StorageBackend};
 use crate::domain::{ArtifactId, ArtifactMetadata};
+
+mod azure;
+
+pub use azure::AzureStorage;
 
 const SSE_HEADER: http::HeaderName = http::HeaderName::from_static("x-amz-server-side-encryption");
 const ARTIFACT_TAG: &str = "x-artifact-tag";
 const ARTIFACT_DURATION: &str = "x-artifact-duration";
 
-pub type ArtifactStream = ResponseDataStream;
+/// The bytes of a stored artifact, as the backend sends them.
+pub struct ArtifactStream {
+    pub bytes: BoxStream<'static, Result<Bytes, StorageError>>,
+}
 
 /// Time limits for requests to the bucket.
 #[derive(Clone, Copy, Debug)]
-struct S3Timeouts {
+struct StorageTimeouts {
     /// Limit for a whole request with a short body: HEAD, and each PUT part.
     request: Duration,
     /// Limit for each wait during a download: for the response, then for each chunk.
     stream_idle: Duration,
 }
 
-impl Default for S3Timeouts {
+impl Default for StorageTimeouts {
     fn default() -> Self {
         Self {
             request: Duration::from_secs(60),
@@ -34,17 +42,17 @@ impl Default for S3Timeouts {
     }
 }
 
-fn timed_out() -> S3Error {
-    S3Error::Io(io::Error::new(
+fn timed_out() -> StorageError {
+    StorageError::Unreachable(Box::new(io::Error::new(
         io::ErrorKind::TimedOut,
-        "S3 sent no data within the time limit",
-    ))
+        "storage sent no data within the time limit",
+    )))
 }
 
 /// Ends the stream with an error when the next chunk takes longer than `idle`.
-fn with_idle_timeout<S, T>(inner: S, idle: Duration) -> impl Stream<Item = Result<T, S3Error>>
+fn with_idle_timeout<S, T>(inner: S, idle: Duration) -> impl Stream<Item = Result<T, StorageError>>
 where
-    S: Stream<Item = Result<T, S3Error>> + Unpin,
+    S: Stream<Item = Result<T, StorageError>> + Unpin,
 {
     stream::unfold(Some(inner), move |state| async move {
         let mut inner = state?;
@@ -86,14 +94,14 @@ pub enum StorageError {
     /// The bucket answered, but holds no object under that path.
     NotFound,
     /// The bucket could not be reached, or rejected the request.
-    Unreachable(S3Error),
+    Unreachable(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound => write!(f, "no such object in the bucket"),
-            Self::Unreachable(error) => write!(f, "S3 request failed: {error}"),
+            Self::Unreachable(error) => write!(f, "storage request failed: {error}"),
         }
     }
 }
@@ -102,7 +110,7 @@ impl std::error::Error for StorageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NotFound => None,
-            Self::Unreachable(error) => Some(error),
+            Self::Unreachable(error) => Some(error.as_ref()),
         }
     }
 }
@@ -111,23 +119,67 @@ impl From<S3Error> for StorageError {
     fn from(error: S3Error) -> Self {
         match error {
             S3Error::HttpFailWithBody(404, _) => Self::NotFound,
-            other => Self::Unreachable(other),
+            other => Self::Unreachable(Box::new(other)),
         }
     }
 }
 
-pub struct Storage {
+#[derive(Debug)]
+pub enum Storage {
+    S3(S3Storage),
+    Azure(AzureStorage),
+}
+
+impl Storage {
+    pub fn new(settings: &AppSettings) -> Self {
+        match settings.storage_backend {
+            StorageBackend::S3 => Self::S3(S3Storage::new(settings)),
+            StorageBackend::Azure => Self::Azure(AzureStorage::new(&settings.azure)),
+        }
+    }
+
+    pub async fn get_file(&self, id: &ArtifactId) -> Result<ArtifactStream, StorageError> {
+        match self {
+            Self::S3(storage) => storage.get_file(id).await,
+            Self::Azure(storage) => storage.get_file(id).await,
+        }
+    }
+
+    pub async fn head_file(&self, id: &ArtifactId) -> Result<ArtifactMetadata, StorageError> {
+        match self {
+            Self::S3(storage) => storage.head_file(id).await,
+            Self::Azure(storage) => storage.head_file(id).await,
+        }
+    }
+
+    pub async fn put_file_stream<R>(
+        &self,
+        id: &ArtifactId,
+        reader: &mut R,
+        metadata: &ArtifactMetadata,
+    ) -> Result<(), StorageError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        match self {
+            Self::S3(storage) => storage.put_file_stream(id, reader, metadata).await,
+            Self::Azure(storage) => storage.put_file_stream(id, reader, metadata).await,
+        }
+    }
+}
+
+pub struct S3Storage {
     bucket: Box<Bucket>,
     /// The same bucket without a total time limit, because a large download
     /// can take longer than any fixed limit. `timeouts.stream_idle` guards it.
     stream_bucket: Box<Bucket>,
-    timeouts: S3Timeouts,
+    timeouts: StorageTimeouts,
     server_side_encryption: Option<S3ServerSideEncryption>,
 }
 
-impl fmt::Debug for Storage {
+impl fmt::Debug for S3Storage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Storage")
+        f.debug_struct("S3Storage")
             .field("bucket_name", &self.bucket.name)
             .field("region", &self.bucket.region)
             .field("timeouts", &self.timeouts)
@@ -136,12 +188,12 @@ impl fmt::Debug for Storage {
     }
 }
 
-impl Storage {
+impl S3Storage {
     pub fn new(settings: &AppSettings) -> Self {
-        Self::with_timeouts(settings, S3Timeouts::default())
+        Self::with_timeouts(settings, StorageTimeouts::default())
     }
 
-    fn with_timeouts(settings: &AppSettings, timeouts: S3Timeouts) -> Self {
+    fn with_timeouts(settings: &AppSettings, timeouts: StorageTimeouts) -> Self {
         let region = match &settings.s3_endpoint {
             Some(endpoint) => Region::Custom {
                 endpoint: endpoint.clone(),
@@ -191,12 +243,14 @@ impl Storage {
     #[tracing::instrument(name = "get S3 file", skip(id))]
     pub async fn get_file(&self, id: &ArtifactId) -> Result<ArtifactStream, StorageError> {
         let idle = self.timeouts.stream_idle;
-        let mut file =
+        let file =
             tokio::time::timeout(idle, self.stream_bucket.get_object_stream(object_path(id)))
                 .await
-                .map_err(|_| StorageError::Unreachable(timed_out()))??;
-        file.bytes = Box::pin(with_idle_timeout(file.bytes, idle));
-        Ok(file)
+                .map_err(|_| timed_out())??;
+        let bytes = file.bytes.map(|chunk| chunk.map_err(StorageError::from));
+        Ok(ArtifactStream {
+            bytes: Box::pin(with_idle_timeout(bytes, idle)),
+        })
     }
 
     /// Returns the user metadata stored on the S3 object, or reports that the
@@ -364,6 +418,8 @@ mod tests {
             s3_bucket_name: "turbo".to_owned(),
             s3_server_side_encryption: None,
             turbo_token: None,
+            storage_backend: StorageBackend::S3,
+            azure: Default::default(),
         }
     }
 
@@ -418,15 +474,15 @@ mod tests {
         endpoint
     }
 
-    fn storage_for(endpoint: String, timeouts: S3Timeouts) -> Storage {
+    fn storage_for(endpoint: String, timeouts: StorageTimeouts) -> S3Storage {
         let settings = AppSettings {
             s3_endpoint: Some(endpoint),
             ..settings_with_credentials()
         };
-        Storage::with_timeouts(&settings, timeouts)
+        S3Storage::with_timeouts(&settings, timeouts)
     }
 
-    const SHORT: S3Timeouts = S3Timeouts {
+    const SHORT: StorageTimeouts = StorageTimeouts {
         request: Duration::from_millis(300),
         stream_idle: Duration::from_millis(300),
     };
@@ -435,11 +491,11 @@ mod tests {
         ArtifactId::new("team".to_owned(), "abc123".to_owned()).unwrap()
     }
 
-    async fn read_all(storage: &Storage) -> Result<usize, StorageError> {
+    async fn read_all(storage: &S3Storage) -> Result<usize, StorageError> {
         let mut file = storage.get_file(&artifact()).await?;
         let mut read = 0;
         while let Some(chunk) = file.bytes.next().await {
-            read += chunk.map_err(StorageError::Unreachable)?.len();
+            read += chunk?.len();
         }
         Ok(read)
     }
